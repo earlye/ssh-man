@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      patch: ${{ steps.version.outputs.patch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Calculate version
+        id: version
+        run: |
+          PATCH="${{ github.run_number }}+$(git rev-parse --short HEAD)"
+          VERSION=$(make QUIET=1 version PATCH="$PATCH")
+          echo "patch=$PATCH" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+  build:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - name: darwin-arm64
+            goarch: arm64
+          - name: darwin-x86_64
+            goarch: amd64
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.21'
+
+      - name: Build
+        env:
+          GOARCH: ${{ matrix.goarch }}
+        run: make PATCH="${{ needs.version.outputs.patch }}" QUIET=1
+
+      - name: Package
+        run: |
+          mkdir -p dist/bin
+          cp bin/ssh-man dist/bin/
+          tar -czvf ssh-man-${{ matrix.name }}-v${{ needs.version.outputs.version }}.tar.gz -C dist/bin ssh-man
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-man-${{ matrix.name }}
+          path: ssh-man-*.tar.gz
+
+  release:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      arm64_sha: ${{ steps.sha.outputs.arm64 }}
+      x86_64_sha: ${{ steps.sha.outputs.x86_64 }}
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List artifacts
+        run: ls -la artifacts/
+
+      - name: Calculate SHA256
+        id: sha
+        run: |
+          ARM64_SHA=$(shasum -a 256 artifacts/*darwin-arm64*.tar.gz | cut -d' ' -f1)
+          X86_64_SHA=$(shasum -a 256 artifacts/*darwin-x86_64*.tar.gz | cut -d' ' -f1)
+          echo "arm64=$ARM64_SHA" >> $GITHUB_OUTPUT
+          echo "x86_64=$X86_64_SHA" >> $GITHUB_OUTPUT
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.version.outputs.version }}
+          name: v${{ needs.version.outputs.version }}
+          files: artifacts/*.tar.gz
+          generate_release_notes: true
+
+  update-homebrew:
+    needs: [version, release]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Trigger Homebrew tap update
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          PAYLOAD: |
+            {
+              "formula": "ssh-man",
+              "template_url": "https://raw.githubusercontent.com/earlye/ssh-man/v${{ needs.version.outputs.version }}/homebrew/ssh-man.rb.template",
+              "version": "${{ needs.version.outputs.version }}",
+              "arm64_url": "https://github.com/earlye/ssh-man/releases/download/v${{ needs.version.outputs.version }}/ssh-man-darwin-arm64-v${{ needs.version.outputs.version }}.tar.gz",
+              "arm64_sha": "${{ needs.release.outputs.arm64_sha }}",
+              "x86_64_url": "https://github.com/earlye/ssh-man/releases/download/v${{ needs.version.outputs.version }}/ssh-man-darwin-x86_64-v${{ needs.version.outputs.version }}.tar.gz",
+              "x86_64_sha": "${{ needs.release.outputs.x86_64_sha }}"
+            }
+        run: |
+          set -x
+          jq -Mc -n \
+            --arg event_type "update-formula" \
+            --argjson client_payload "$PAYLOAD" \
+            '{event_type: $event_type, client_payload: $client_payload}' \
+            | gh api repos/earlye/homebrew-tap/dispatches --input -

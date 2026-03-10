@@ -1,0 +1,25 @@
+class SshMan < Formula
+  desc "SSH configuration and known_hosts management CLI"
+  homepage "https://github.com/earlye/ssh-man"
+  license "MIT"
+  version "${version}"
+
+  on_macos do
+    on_arm do
+      url "${arm64_url}"
+      sha256 "${arm64_sha}"
+    end
+    on_intel do
+      url "${x86_64_url}"
+      sha256 "${x86_64_sha}"
+    end
+  end
+
+  def install
+    bin.install "ssh-man"
+  end
+
+  test do
+    assert_match "known_hosts", shell_output("#{bin}/ssh-man known_hosts --help 2>&1")
+  end
+end
