@@ -51,5 +51,12 @@ ssh-man known-hosts refresh-keys <host:port> [host:port...] [--port 22]
 Example:
 
 ```bash
-ssh-man known-hosts refresh-keys github.com:22 git.thenewentity.com:2200
+ssh-man known-hosts refresh-keys github.com:22 other.com:2022
 ```
+
+**Concurrency and known_hosts** — When multiple processes update `known_hosts` at once (e.g. many tunnels with `--refresh-keys`), the file can be corrupted. ssh-man uses an advisory lock so cooperating processes serialize safely:
+
+- **Lock file:** `~/.ssh/known_hosts.lock` (when running as root, the lock is under root’s `~/.ssh`).
+- **Rule:** Before any read-modify-write of `known_hosts`, take an **exclusive** file lock on this lock file (e.g. `flock(LOCK_EX)`), perform the update, then release. ssh-man does this for `refresh-keys` and `rm`.
+- **Atomic updates:** ssh-man writes the new content to a temporary file in the same directory and renames it over `known_hosts`, so observers never see a half-written file.
+- **Opt-in:** Other tools (e.g. boundaryman) that modify `known_hosts` should take the same lock so parallel runs don’t corrupt the file.

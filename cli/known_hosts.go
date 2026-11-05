@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -10,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 )
@@ -33,54 +33,136 @@ func knownHostsPath() (string, error) {
 	return filepath.Join(home, ".ssh", "known_hosts"), nil
 }
 
-// refreshHostKeys removes any existing key for host:port from known_hosts,
-// runs ssh-keyscan for that host:port, and appends the result to known_hosts.
-func refreshHostKeys(jumpHost, jumpPort string) error {
+// knownHostsLockPath returns the path to the lock file for known_hosts (~/.ssh/known_hosts.lock).
+func knownHostsLockPath() (string, error) {
+	knownHosts, err := knownHostsPath()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(knownHosts), "known_hosts.lock"), nil
+}
+
+// withKnownHostsLock runs fn while holding an exclusive lock on known_hosts.lock.
+func withKnownHostsLock(fn func() error) error {
 	knownHosts, err := knownHostsPath()
 	if err != nil {
 		return err
 	}
+	lockPath, err := knownHostsLockPath()
+	if err != nil {
+		return err
+	}
+	sshDir := filepath.Dir(knownHosts)
+	if err := os.MkdirAll(sshDir, 0700); err != nil {
+		return fmt.Errorf("create %s: %w", sshDir, err)
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("open lock file %s: %w", lockPath, err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("lock %s: %w", lockPath, err)
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return fn()
+}
 
+// lineMatchesHost reports whether a known_hosts line's host field matches hostSpec.
+// The first field can be "host", "host1,host2", or "[host]:port".
+func lineMatchesHost(line, hostSpec string) bool {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return false
+	}
+	firstSpace := strings.Index(line, " ")
+	if firstSpace <= 0 {
+		return false
+	}
+	hostnames := line[:firstSpace]
+	if hostnames == hostSpec {
+		return true
+	}
+	for _, part := range strings.Split(hostnames, ",") {
+		if strings.TrimSpace(part) == hostSpec {
+			return true
+		}
+	}
+	return false
+}
+
+// refreshHostKeys removes any existing key for host:port from known_hosts,
+// runs ssh-keyscan for that host:port, and atomically writes the updated file.
+func refreshHostKeys(jumpHost, jumpPort string) error {
 	hostSpec := jumpHost
 	if jumpPort != "22" {
 		hostSpec = "[" + jumpHost + "]:" + jumpPort
 	}
 
-	// Remove existing key for this host:port (ignore only "host not in file")
-	fmt.Printf("ssh-man: ssh-keygen -R %s\n", hostSpec)
-	keygen := exec.Command("ssh-keygen", "-R", hostSpec)
-	stderr, _ := keygen.StderrPipe()
-	_ = keygen.Start()
-	serr, _ := io.ReadAll(stderr)
-	waitErr := keygen.Wait()
-	if waitErr != nil {
-		errStr := string(serr)
-		if !strings.Contains(errStr, "not found") {
-			return fmt.Errorf("ssh-keygen -R %s: %w\n%s", hostSpec, waitErr, errStr)
-		}
-	}
-
-	// Fetch current key(s) and append to known_hosts
+	// Fetch current key(s) first (no file I/O)
 	fmt.Printf("ssh-man: ssh-keyscan -p %s %s\n", jumpPort, jumpHost)
 	keyscan := exec.Command("ssh-keyscan", "-p", jumpPort, jumpHost)
 	keyscan.Stdin = nil
-	out, err := keyscan.CombinedOutput()
+	newKeys, err := keyscan.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("ssh-keyscan %s: %w\n%s", jumpHost, err, out)
+		return fmt.Errorf("ssh-keyscan %s: %w\n%s", jumpHost, err, newKeys)
 	}
-	if len(out) == 0 {
+	if len(newKeys) == 0 {
 		return fmt.Errorf("ssh-keyscan returned no keys for %s", jumpHost)
 	}
-	fmt.Printf("ssh-man: appending to %s\n", knownHosts)
-	f, err := os.OpenFile(knownHosts, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return fmt.Errorf("open %s: %w", knownHosts, err)
-	}
-	defer f.Close()
-	if _, err := f.Write(out); err != nil {
-		return fmt.Errorf("append to %s: %w", knownHosts, err)
-	}
-	return nil
+
+	return withKnownHostsLock(func() error {
+		knownHosts, err := knownHostsPath()
+		if err != nil {
+			return err
+		}
+
+		// Read current content (empty if missing)
+		data, err := os.ReadFile(knownHosts)
+		if err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("read %s: %w", knownHosts, err)
+		}
+		if os.IsNotExist(err) {
+			data = nil
+		}
+
+		lines := strings.Split(string(data), "\n")
+		hasTrailingNewline := len(data) > 0 && data[len(data)-1] == '\n'
+		if hasTrailingNewline && len(lines) > 0 && lines[len(lines)-1] == "" {
+			// keep empty final element for Join
+		} else if !hasTrailingNewline && len(lines) == 1 && lines[0] == "" {
+			lines = nil
+		}
+
+		// Remove lines matching this host:port
+		var kept []string
+		for _, line := range lines {
+			if !lineMatchesHost(line, hostSpec) {
+				kept = append(kept, line)
+			}
+		}
+
+		// Append new keys (ssh-keyscan output may be multiple lines, trim one trailing newline when appending)
+		newKeysStr := strings.TrimSuffix(string(newKeys), "\n")
+		kept = append(kept, strings.Split(newKeysStr, "\n")...)
+
+		out := strings.Join(kept, "\n")
+		if len(kept) > 0 {
+			out += "\n"
+		}
+
+		// Atomic write: temp in same directory then rename
+		tmpPath := knownHosts + ".tmp"
+		if err := os.WriteFile(tmpPath, []byte(out), 0644); err != nil {
+			return fmt.Errorf("write %s: %w", tmpPath, err)
+		}
+		defer os.Remove(tmpPath) // clean up on failure path
+		if err := os.Rename(tmpPath, knownHosts); err != nil {
+			return fmt.Errorf("rename %s -> %s: %w", tmpPath, knownHosts, err)
+		}
+		fmt.Printf("ssh-man: updated %s\n", knownHosts)
+		return nil
+	})
 }
 
 var knownHostsCmd = &cobra.Command{
@@ -165,55 +247,63 @@ func runKnownHostsRm(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	path, err := knownHostsPath()
-	if err != nil {
-		return err
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("known_hosts file not found: %s", path)
+	return withKnownHostsLock(func() error {
+		path, err := knownHostsPath()
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("reading %s: %w", path, err)
-	}
 
-	lines := strings.Split(string(data), "\n")
-	// If file ends with newline, Split leaves an empty final element; preserve that for write.
-	hasTrailingNewline := len(data) > 0 && data[len(data)-1] == '\n'
-	if hasTrailingNewline && len(lines) > 0 && lines[len(lines)-1] == "" {
-		// Keep the empty string so Join gives trailing newline
-	} else if !hasTrailingNewline && len(lines) == 1 && lines[0] == "" {
-		lines = nil // empty file
-	}
-
-	numLines := len(lines)
-	for _, n := range lineNums {
-		if n < 1 || n > numLines {
-			return fmt.Errorf("line %d is out of range (file has %d lines)", n, numLines)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return fmt.Errorf("known_hosts file not found: %s", path)
+			}
+			return fmt.Errorf("reading %s: %w", path, err)
 		}
-	}
 
-	// Remove lines in descending order (so indices stay valid).
-	removed := make(map[int]bool)
-	for _, n := range lineNums {
-		removed[n-1] = true
-	}
-	newLines := make([]string, 0, numLines-len(lineNums))
-	for i, line := range lines {
-		if !removed[i] {
-			newLines = append(newLines, line)
+		lines := strings.Split(string(data), "\n")
+		// If file ends with newline, Split leaves an empty final element; preserve that for write.
+		hasTrailingNewline := len(data) > 0 && data[len(data)-1] == '\n'
+		if hasTrailingNewline && len(lines) > 0 && lines[len(lines)-1] == "" {
+			// Keep the empty string so Join gives trailing newline
+		} else if !hasTrailingNewline && len(lines) == 1 && lines[0] == "" {
+			lines = nil // empty file
 		}
-	}
 
-	out := strings.Join(newLines, "\n")
-	if hasTrailingNewline || len(newLines) > 0 {
-		out += "\n"
-	}
-	if err := os.WriteFile(path, []byte(out), 0644); err != nil {
-		return fmt.Errorf("writing %s: %w", path, err)
-	}
-	return nil
+		numLines := len(lines)
+		for _, n := range lineNums {
+			if n < 1 || n > numLines {
+				return fmt.Errorf("line %d is out of range (file has %d lines)", n, numLines)
+			}
+		}
+
+		// Remove lines in descending order (so indices stay valid).
+		removed := make(map[int]bool)
+		for _, n := range lineNums {
+			removed[n-1] = true
+		}
+		newLines := make([]string, 0, numLines-len(lineNums))
+		for i, line := range lines {
+			if !removed[i] {
+				newLines = append(newLines, line)
+			}
+		}
+
+		out := strings.Join(newLines, "\n")
+		if hasTrailingNewline || len(newLines) > 0 {
+			out += "\n"
+		}
+
+		tmpPath := path + ".tmp"
+		if err := os.WriteFile(tmpPath, []byte(out), 0644); err != nil {
+			return fmt.Errorf("writing %s: %w", tmpPath, err)
+		}
+		defer os.Remove(tmpPath)
+		if err := os.Rename(tmpPath, path); err != nil {
+			return fmt.Errorf("rename %s -> %s: %w", tmpPath, path, err)
+		}
+		return nil
+	})
 }
 
 // parseLineNumbers parses args as 1-based line numbers, deduplicates, and sorts descending.
